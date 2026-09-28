@@ -1,14 +1,19 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.util.Calendar
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.io.File
 
 class WalletViewModel(application: Application, private val repository: BudgieRepository) : AndroidViewModel(application) {
 
@@ -1317,6 +1322,52 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                 cal.timeInMillis
             }
             else -> 0L // Custom or infinity
+        }
+    }
+
+    fun exportFullDatabaseBackup(context: Context, onComplete: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val backup = BudgieBackup(
+                    accounts = accounts.value,
+                    categories = categories.value,
+                    transactions = transactions.value,
+                    budgets = budgets.value,
+                    savingsGoals = savingsGoals.value,
+                    plannedTransactions = plannedTransactions.value
+                )
+
+                val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+                val jsonAdapter = moshi.adapter(BudgieBackup::class.java)
+                val jsonStr = jsonAdapter.toJson(backup)
+
+                val fileName = "budgie_backup_${System.currentTimeMillis()}.json"
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                val file = File(downloadsDir, fileName)
+                file.writeText(jsonStr, Charsets.UTF_8)
+
+                onComplete(true, "Backup completato: Download/${file.name}")
+            } catch (e: Exception) {
+                try {
+                    val cacheDir = context.cacheDir
+                    val file = File(cacheDir, "budgie_backup.json")
+                    val backup = BudgieBackup(
+                        accounts = accounts.value,
+                        categories = categories.value,
+                        transactions = transactions.value,
+                        budgets = budgets.value,
+                        savingsGoals = savingsGoals.value,
+                        plannedTransactions = plannedTransactions.value
+                    )
+                    val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+                    val jsonStr = moshi.adapter(BudgieBackup::class.java).toJson(backup)
+                    file.writeText(jsonStr, Charsets.UTF_8)
+                    onComplete(true, "Backup salvato in cache: ${file.absolutePath}")
+                } catch (ex: Exception) {
+                    onComplete(false, "Errore backup: ${ex.localizedMessage}")
+                }
+            }
         }
     }
 

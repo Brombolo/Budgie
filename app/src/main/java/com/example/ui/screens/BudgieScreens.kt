@@ -7701,6 +7701,7 @@ fun ExportScreen(
 
     var startDate by remember { mutableStateOf(defaultStartDate) }
     var endDate by remember { mutableStateOf(defaultEndDate) }
+    var backupStatusMsg by remember { mutableStateOf<String?>(null) }
 
     val sdfDisplay = remember { java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ITALIAN) }
 
@@ -7720,6 +7721,41 @@ fun ExportScreen(
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
+        // Complete App Backup Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.2f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f))
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("💾", fontSize = 28.sp)
+                    Column {
+                        Text("Backup Completo Applicazione".t(language), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.tertiary)
+                        Text("Esporta un file di backup JSON contenente conti, categorie, transazioni, budget e obiettivi.".t(language), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                    }
+                }
+                Button(
+                    onClick = {
+                        viewModel.exportFullDatabaseBackup(context) { success, msg ->
+                            backupStatusMsg = msg
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Save, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Crea Backup Completo (JSON)".t(language))
+                }
+                if (backupStatusMsg != null) {
+                    Text(backupStatusMsg!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
         // Card header
         Card(
             modifier = Modifier.fillMaxWidth(),

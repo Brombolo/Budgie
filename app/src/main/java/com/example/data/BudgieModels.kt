@@ -79,3 +79,12 @@ data class PlannedTransaction(
     val lastExecutedDate: Long? = null, // timestamp of last execution
     val isActive: Boolean = true
 )
+
+data class BudgieBackup(
+    val accounts: List<Account>,
+    val categories: List<Category>,
+    val transactions: List<Transaction>,
+    val budgets: List<Budget>,
+    val savingsGoals: List<SavingsGoal>,
+    val plannedTransactions: List<PlannedTransaction>
+)
