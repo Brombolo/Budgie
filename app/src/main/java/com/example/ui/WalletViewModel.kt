@@ -316,6 +316,26 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             _selectedAccountId.value = if (lastSelected == -1) null else lastSelected
         }
 
+        // Controllo al primissimo avvio: se presente un backup in Download, importalo automaticamente
+        viewModelScope.launch {
+            val completed = prefs.getBoolean("onboarding_completed", false)
+            if (!completed) {
+                try {
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (downloadsDir.exists()) {
+                        val backupFiles = downloadsDir.listFiles { _, name -> name.startsWith("budgie_backup_") && name.endsWith(".json") }
+                        if (backupFiles != null && backupFiles.isNotEmpty()) {
+                            val latestFile = backupFiles.maxByOrNull { it.lastModified() }
+                            if (latestFile != null) {
+                                val jsonStr = latestFile.readText(Charsets.UTF_8)
+                                importDatabaseFromJson(getApplication(), jsonStr) { _, _ -> }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         // Popola categorie se vuote e azzera dati se onboarding non completato
         viewModelScope.launch {
             val currentLang = prefs.getString("app_language", "Italiano") ?: "Italiano"
@@ -1367,6 +1387,136 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                 } catch (ex: Exception) {
                     onComplete(false, "Errore backup: ${ex.localizedMessage}")
                 }
+            }
+        }
+    }
+
+    fun importDatabaseFromJson(context: Context, jsonString: String, onComplete: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+                val jsonAdapter = moshi.adapter(BudgieBackup::class.java)
+                val backup = jsonAdapter.fromJson(jsonString)
+
+                if (backup == null) {
+                    onComplete(false, "File di backup non valido o corrotto.")
+                    return@launch
+                }
+
+                val accountIdMap = mutableMapOf<Int, Int>()
+                backup.accounts.forEach { acc ->
+                    val newId = repository.insertAccount(
+                        Account(
+                            name = acc.name,
+                            type = acc.type,
+                            balance = acc.balance,
+                            isIncludedInTotal = acc.isIncludedInTotal
+                        )
+                    ).toInt()
+                    accountIdMap[acc.id] = newId
+                }
+
+                val categoryIdMap = mutableMapOf<Int, Int>()
+                backup.categories.filter { it.parentCategoryId == null }.forEach { cat ->
+                    val newId = repository.insertCategory(
+                        Category(
+                            name = cat.name,
+                            iconEmoji = cat.iconEmoji,
+                            parentCategoryId = null,
+                            isCustom = cat.isCustom,
+                            type = cat.type,
+                            isQuickAction = cat.isQuickAction
+                        )
+                    ).toInt()
+                    categoryIdMap[cat.id] = newId
+                }
+                backup.categories.filter { it.parentCategoryId != null }.forEach { subCat ->
+                    val newParentId = subCat.parentCategoryId?.let { categoryIdMap[it] }
+                    val newId = repository.insertCategory(
+                        Category(
+                            name = subCat.name,
+                            iconEmoji = subCat.iconEmoji,
+                            parentCategoryId = newParentId,
+                            isCustom = subCat.isCustom,
+                            type = subCat.type,
+                            isQuickAction = subCat.isQuickAction
+                        )
+                    ).toInt()
+                    categoryIdMap[subCat.id] = newId
+                }
+
+                backup.transactions.forEach { tx ->
+                    if (tx.type != "VirtualSaving" && tx.type != "VirtualWithdrawal" && tx.savingsGoalId == null &&
+                        !tx.title.contains("Accantonamento", true) && !tx.title.contains("Svincolo", true)) {
+                        val newSourceAcc = accountIdMap[tx.sourceAccountId] ?: return@forEach
+                        val newDestAcc = tx.destinationAccountId?.let { accountIdMap[it] }
+                        val newCatId = tx.categoryId?.let { categoryIdMap[it] }
+
+                        repository.insertTransaction(
+                            Transaction(
+                                title = tx.title,
+                                amount = tx.amount,
+                                type = tx.type,
+                                timestamp = tx.timestamp,
+                                categoryId = newCatId,
+                                sourceAccountId = newSourceAcc,
+                                destinationAccountId = newDestAcc,
+                                isFromPlanned = tx.isFromPlanned
+                            )
+                        )
+                    }
+                }
+
+                backup.budgets.forEach { budget ->
+                    val newCatId = budget.categoryId?.let { categoryIdMap[it] }
+                    val newSubId = budget.subCategoryId?.let { categoryIdMap[it] }
+                    val newAccId = budget.accountId?.let { accountIdMap[it] }
+                    repository.insertBudget(
+                        Budget(
+                            categoryId = newCatId,
+                            subCategoryId = newSubId,
+                            accountId = newAccId,
+                            amountLimit = budget.amountLimit,
+                            period = budget.period,
+                            notifyOnOverflow = budget.notifyOnOverflow,
+                            autoRenew = budget.autoRenew,
+                            createdAt = budget.createdAt,
+                            isPinnedToHome = budget.isPinnedToHome
+                        )
+                    )
+                }
+
+                backup.plannedTransactions.forEach { planned ->
+                    val newCatId = planned.categoryId?.let { categoryIdMap[it] }
+                    val newSubId = planned.subCategoryId?.let { categoryIdMap[it] }
+                    val newSourceAcc = accountIdMap[planned.sourceAccountId] ?: return@forEach
+                    val newDestAcc = planned.destinationAccountId?.let { accountIdMap[it] }
+
+                    repository.insertPlannedTransaction(
+                        PlannedTransaction(
+                            title = planned.title,
+                            type = planned.type,
+                            isRecurring = planned.isRecurring,
+                            frequencyInterval = planned.frequencyInterval,
+                            frequencyUnit = planned.frequencyUnit,
+                            startDate = planned.startDate,
+                            amount = planned.amount,
+                            categoryId = newCatId,
+                            subCategoryId = newSubId,
+                            sourceAccountId = newSourceAcc,
+                            destinationAccountId = newDestAcc,
+                            lastExecutedDate = planned.lastExecutedDate,
+                            isActive = planned.isActive
+                        )
+                    )
+                }
+
+                prefs.edit().putBoolean("onboarding_completed", true).apply()
+                onboardingCompleted.value = true
+
+                onComplete(true, "Backup importato con successo!")
+            } catch (e: Exception) {
+                onComplete(false, "Errore importazione: ${e.localizedMessage}")
             }
         }
     }

@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -7703,6 +7705,25 @@ fun ExportScreen(
     var endDate by remember { mutableStateOf(defaultEndDate) }
     var backupStatusMsg by remember { mutableStateOf<String?>(null) }
 
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val inputStream = context.contentResolver.openInputStream(uri)
+                val jsonStr = inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                inputStream?.close()
+                if (jsonStr.isNotBlank()) {
+                    viewModel.importDatabaseFromJson(context, jsonStr) { success, msg ->
+                        backupStatusMsg = msg
+                    }
+                }
+            } catch (e: Exception) {
+                backupStatusMsg = "Errore lettura file: ${e.localizedMessage}"
+            }
+        }
+    }
+
     val sdfDisplay = remember { java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ITALIAN) }
 
     // Count matching transactions
@@ -7749,6 +7770,16 @@ fun ExportScreen(
                     Icon(Icons.Default.Save, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Crea Backup Completo (JSON)".t(language))
+                }
+                OutlinedButton(
+                    onClick = { importJsonLauncher.launch("application/json") },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.tertiary),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Ripristina Backup da JSON".t(language))
                 }
                 if (backupStatusMsg != null) {
                     Text(backupStatusMsg!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
