@@ -47,7 +47,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
     }
 
     private fun persistDismissedNotificationId(id: String) {
-        val updated = (dismissedNotificationIds.value + id).takeLast(MAX_PERSISTED_NOTIFICATION_IDS).toSet()
+        val updated = (dismissedNotificationIds.value + id).toList().takeLast(MAX_PERSISTED_NOTIFICATION_IDS).toSet()
         dismissedNotificationIds.value = updated
         prefs.edit().putStringSet("dismissed_notification_ids", updated).apply()
     }
@@ -141,6 +141,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
 
     fun clearAllNotifications() {
         val allIds = (dismissedNotificationIds.value + notifications.value.map { it.id })
+            .toList()
             .takeLast(MAX_PERSISTED_NOTIFICATION_IDS)
             .toSet()
         dismissedNotificationIds.value = allIds
@@ -572,7 +573,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                     "Deutsch" -> "Initialer Kontostand"
                     else -> "Saldo iniziale"
                 }
-                val catType = if (firstAccountBalance >= 0) "Income" else "Expense"
+                val catType = if (initialBalance >= 0) "Income" else "Expense"
                 var saldoInizialeCat = allCats.find {
                     it.name.equals(targetCatName, ignoreCase = true) ||
                         it.name.equals("Saldo iniziale", ignoreCase = true) ||
@@ -602,7 +603,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                 repository.insertTransaction(
                     Transaction(
                         title = saldoInizialeCat.name,
-                        amount = kotlin.math.abs(firstAccountBalance),
+                        amount = kotlin.math.abs(initialBalance),
                         type = catType,
                         timestamp = System.currentTimeMillis(),
                         categoryId = saldoInizialeCat.id,
