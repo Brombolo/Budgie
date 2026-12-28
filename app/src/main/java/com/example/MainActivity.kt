@@ -84,7 +84,7 @@ fun MainAppContainer(
         var showNotificationDialog by remember { mutableStateOf(false) }
         var showingHistoryMode by remember { mutableStateOf(false) }
 
-        BackHandler(enabled = currentScreen != BudgieScreen.HOME) {
+        BackHandler(enabled = drawerState.isOpen || currentScreen != BudgieScreen.HOME) {
             if (drawerState.isOpen) {
                 coroutineScope.launch { drawerState.close() }
             } else {
@@ -205,7 +205,6 @@ fun MainAppContainer(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                val coroutineScope = rememberCoroutineScope()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -229,7 +228,7 @@ fun MainAppContainer(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Menu,
-                                contentDescription = "Menu",
+                                contentDescription = "Menu".t(language),
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -281,7 +280,7 @@ fun MainAppContainer(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Notifications,
-                                contentDescription = "Notifiche",
+                                contentDescription = "Notifiche".t(language),
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -289,14 +288,15 @@ fun MainAppContainer(
                         if (unreadCount > 0) {
                             Box(
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                                     .align(Alignment.TopEnd)
                                     .clip(CircleShape)
-                                    .background(Color.Red),
+                                    .background(Color.Red)
+                                    .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = unreadCount.toString(),
+                                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
                                     color = Color.White,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold

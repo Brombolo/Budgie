@@ -27,9 +27,6 @@ interface BudgieDao {
     @Query("SELECT * FROM transactions ORDER BY timestamp DESC")
     fun getAllTransactions(): Flow<List<Transaction>>
 
-    @Query("SELECT * FROM transactions WHERE type != 'Transfer' ORDER BY timestamp DESC")
-    fun getAllNonTransferTransactions(): Flow<List<Transaction>>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(transaction: Transaction): Long
 

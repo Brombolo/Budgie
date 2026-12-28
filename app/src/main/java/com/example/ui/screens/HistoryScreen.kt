@@ -1,4 +1,59 @@
-// --- SCREEN 2: HISTORY SCREEN ---
+package com.example.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.*
+import com.example.ui.*
+import com.example.ui.translations.TranslationProvider
+import java.text.DecimalFormat
+import java.text.SimpleDateFormat
+import java.util.*
+
+
 @Composable
 fun HistoryScreen(
     viewModel: WalletViewModel,
@@ -27,6 +82,10 @@ fun HistoryScreen(
     }
     val monthNameFormatter = remember(locale) { java.text.SimpleDateFormat("MMMM", locale) }
     val monthYearFormatter = remember(locale) { java.text.SimpleDateFormat("MMMM yyyy", locale) }
+    val searchDateFormatter = remember { java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ITALIAN) }
+    val searchMonthItFormatter = remember { java.text.SimpleDateFormat("MMMM", java.util.Locale.ITALIAN) }
+    val searchMonthEnFormatter = remember { java.text.SimpleDateFormat("MMMM", java.util.Locale.ENGLISH) }
+    val searchYearFormatter = remember { java.text.SimpleDateFormat("yyyy", java.util.Locale.ITALIAN) }
 
     // Start limit of previous financial month
     val startOfPrevLimit = remember(finMonthDay, filteredTx) {
@@ -36,10 +95,11 @@ fun HistoryScreen(
     }
 
     val (startLimit, endLimit) = remember(selectedMonthCalendar, finMonthDay, filteredTx) {
-        if (selectedMonthCalendar == null) {
+        val cal = selectedMonthCalendar
+        if (cal == null) {
             Pair(startOfPrevLimit, Long.MAX_VALUE)
         } else {
-            val bounds = viewModel.getMonthlyPeriodBounds(selectedMonthCalendar!!.timeInMillis, finMonthDay)
+            val bounds = viewModel.getMonthlyPeriodBounds(cal.timeInMillis, finMonthDay)
             Pair(bounds.first, bounds.second)
         }
     }
@@ -64,13 +124,13 @@ fun HistoryScreen(
                 val sourceAccName = accounts.find { it.id == tx.sourceAccountId }?.name ?: ""
                 val destAccName = tx.destinationAccountId?.let { did -> accounts.find { it.id == did }?.name } ?: ""
 
-                val sdfDay = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale.ITALIAN)
-                val txDateStr = sdfDay.format(java.util.Date(tx.timestamp))
+                val txDate = java.util.Date(tx.timestamp)
+                val txDateStr = searchDateFormatter.format(txDate)
                 val txDateAlt = txDateStr.replace("/", "-")
 
-                val monthNameIt = java.text.SimpleDateFormat("MMMM", java.util.Locale.ITALIAN).format(java.util.Date(tx.timestamp))
-                val monthNameEn = java.text.SimpleDateFormat("MMMM", java.util.Locale.ENGLISH).format(java.util.Date(tx.timestamp))
-                val yearStr = java.text.SimpleDateFormat("yyyy", java.util.Locale.ITALIAN).format(java.util.Date(tx.timestamp))
+                val monthNameIt = searchMonthItFormatter.format(txDate)
+                val monthNameEn = searchMonthEnFormatter.format(txDate)
+                val yearStr = searchYearFormatter.format(txDate)
 
                 val fullMonthYearIt = "$monthNameIt $yearStr"
                 val fullMonthYearEn = "$monthNameEn $yearStr"
@@ -151,13 +211,21 @@ fun HistoryScreen(
         )
 
         // Info text showing visible date range / active period
-        val infoText = if (selectedMonthCalendar == null) {
+        val activeMonthCal = selectedMonthCalendar
+        val infoText = if (activeMonthCal == null) {
             val startOfPrev = java.util.Date(startLimit)
             val prevMonthName = monthNameFormatter.format(startOfPrev).replaceFirstChar { it.uppercaseChar() }
             val dayOfMonth = java.util.Calendar.getInstance().apply { time = startOfPrev }.get(java.util.Calendar.DAY_OF_MONTH)
+            val englishOrdinal = when {
+                dayOfMonth in 11..13 -> "${dayOfMonth}th"
+                dayOfMonth % 10 == 1 -> "${dayOfMonth}st"
+                dayOfMonth % 10 == 2 -> "${dayOfMonth}nd"
+                dayOfMonth % 10 == 3 -> "${dayOfMonth}rd"
+                else -> "${dayOfMonth}th"
+            }
 
             when (language) {
-                "English" -> "Showing transactions from $prevMonthName ${dayOfMonth}th to today"
+                "English" -> "Showing transactions from $prevMonthName $englishOrdinal to today"
                 "Español" -> "Mostrando transacciones desde el $dayOfMonth de $prevMonthName hasta hoy"
                 "Català" -> "Mostrant transaccions des del $dayOfMonth de $prevMonthName fins a avui"
                 "Français" -> "Affichage des transactions du $dayOfMonth $prevMonthName à aujourd'hui"
@@ -165,7 +233,7 @@ fun HistoryScreen(
                 else -> "Mostrate transazioni dal $dayOfMonth $prevMonthName ad oggi"
             }
         } else {
-            val currentMonthName = monthYearFormatter.format(selectedMonthCalendar!!.time).replaceFirstChar { it.uppercaseChar() }
+            val currentMonthName = monthYearFormatter.format(activeMonthCal.time).replaceFirstChar { it.uppercaseChar() }
             when (language) {
                 "English" -> "Showing transactions of $currentMonthName"
                 "Español" -> "Mostrando transacciones de $currentMonthName"
@@ -337,3 +405,5 @@ fun HistoryScreen(
         }
     }
 }
+// --- SCREEN 3: REPORTS SCREEN (STATISTICHE) ---
+

@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlannedTransaction::class
     ],
     version = 9,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class BudgieDatabase : RoomDatabase() {
 
@@ -40,9 +40,8 @@ abstract class BudgieDatabase : RoomDatabase() {
                     BudgieDatabase::class.java,
                     "budgie_database"
                 )
-                .addMigrations(MIGRATION_8_9)
-                .fallbackToDestructiveMigration()
-                .build()
+                    .addMigrations(MIGRATION_8_9)
+                    .build()
                 INSTANCE = instance
                 instance
             }

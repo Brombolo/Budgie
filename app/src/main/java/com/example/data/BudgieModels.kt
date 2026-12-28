@@ -81,10 +81,11 @@ data class PlannedTransaction(
 )
 
 data class BudgieBackup(
-    val accounts: List<Account>,
-    val categories: List<Category>,
-    val transactions: List<Transaction>,
-    val budgets: List<Budget>,
-    val savingsGoals: List<SavingsGoal>,
-    val plannedTransactions: List<PlannedTransaction>
+    val schemaVersion: Int = 2,
+    val accounts: List<Account> = emptyList(),
+    val categories: List<Category> = emptyList(),
+    val transactions: List<Transaction> = emptyList(),
+    val budgets: List<Budget> = emptyList(),
+    val savingsGoals: List<SavingsGoal> = emptyList(),
+    val plannedTransactions: List<PlannedTransaction> = emptyList()
 )

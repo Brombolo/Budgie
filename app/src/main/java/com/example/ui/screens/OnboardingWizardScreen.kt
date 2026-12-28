@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -15,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -36,6 +39,24 @@ fun OnboardingWizardScreen(
 ) {
     // Current App Language
     val language by viewModel.appLanguage.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var restoreStatusMsg by remember { mutableStateOf<String?>(null) }
+    val restoreBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val jsonStr = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                if (jsonStr.isNotBlank()) {
+                    viewModel.importDatabaseFromJson(context, jsonStr) { _, msg ->
+                        restoreStatusMsg = msg
+                    }
+                }
+            } catch (e: Exception) {
+                restoreStatusMsg = "Errore lettura file: ${e.localizedMessage}"
+            }
+        }
+    }
     
     // Onboarding Form States
     var currentStep by remember { mutableIntStateOf(0) }
@@ -292,6 +313,26 @@ fun OnboardingWizardScreen(
                                     }
                                 }
                             }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        OutlinedButton(
+                            onClick = { restoreBackupLauncher.launch("application/json") },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Ripristina Backup da JSON".t(languageToUse))
+                        }
+                        restoreStatusMsg?.let { msg ->
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
                     

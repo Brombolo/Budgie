@@ -3,7 +3,10 @@ package com.example.data
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 
-class BudgieRepository(private val dao: BudgieDao) {
+class BudgieRepository(
+    private val dao: BudgieDao,
+    private val runInTransaction: suspend (block: suspend () -> Unit) -> Unit = { it() }
+) {
 
     val allAccounts: Flow<List<Account>> = dao.getAllAccounts()
     val allTransactions: Flow<List<Transaction>> = dao.getAllTransactions()
@@ -37,6 +40,280 @@ class BudgieRepository(private val dao: BudgieDao) {
     suspend fun insertPlannedTransaction(planned: PlannedTransaction): Long = dao.insertPlannedTransaction(planned)
     suspend fun updatePlannedTransaction(planned: PlannedTransaction) = dao.updatePlannedTransaction(planned)
     suspend fun deletePlannedTransaction(planned: PlannedTransaction) = dao.deletePlannedTransaction(planned)
+
+    /**
+     * Applies or reverts a transaction's effect on account balances.
+     * @param sign +1 to apply the transaction, -1 to revert it.
+     */
+    private suspend fun applyBalanceDelta(
+        type: String,
+        amount: Double,
+        sourceAccountId: Int,
+        destinationAccountId: Int?,
+        sign: Int
+    ) {
+        val src = dao.getAccountById(sourceAccountId) ?: return
+        when (type) {
+            "Expense" -> {
+                dao.updateAccount(src.copy(balance = src.balance - (sign * amount)))
+            }
+            "Income" -> {
+                dao.updateAccount(src.copy(balance = src.balance + (sign * amount)))
+            }
+            "Transfer" -> {
+                if (destinationAccountId != null && destinationAccountId != sourceAccountId) {
+                    val dest = dao.getAccountById(destinationAccountId) ?: return
+                    dao.updateAccount(src.copy(balance = src.balance - (sign * amount)))
+                    dao.updateAccount(dest.copy(balance = dest.balance + (sign * amount)))
+                }
+            }
+        }
+    }
+
+    suspend fun addTransactionAtomically(transaction: Transaction) {
+        runInTransaction {
+            applyBalanceDelta(
+                type = transaction.type,
+                amount = transaction.amount,
+                sourceAccountId = transaction.sourceAccountId,
+                destinationAccountId = transaction.destinationAccountId,
+                sign = 1
+            )
+            dao.insertTransaction(transaction)
+        }
+    }
+
+    suspend fun updateTransactionAtomically(newTx: Transaction, oldTx: Transaction) {
+        runInTransaction {
+            applyBalanceDelta(
+                type = oldTx.type,
+                amount = oldTx.amount,
+                sourceAccountId = oldTx.sourceAccountId,
+                destinationAccountId = oldTx.destinationAccountId,
+                sign = -1
+            )
+            applyBalanceDelta(
+                type = newTx.type,
+                amount = newTx.amount,
+                sourceAccountId = newTx.sourceAccountId,
+                destinationAccountId = newTx.destinationAccountId,
+                sign = 1
+            )
+            dao.updateTransaction(newTx)
+        }
+    }
+
+    suspend fun deleteTransactionAtomically(transaction: Transaction) {
+        runInTransaction {
+            applyBalanceDelta(
+                type = transaction.type,
+                amount = transaction.amount,
+                sourceAccountId = transaction.sourceAccountId,
+                destinationAccountId = transaction.destinationAccountId,
+                sign = -1
+            )
+            dao.deleteTransaction(transaction)
+        }
+    }
+
+    suspend fun executePlannedTransactionAtomically(
+        planned: PlannedTransaction,
+        transaction: Transaction,
+        updatedPlanned: PlannedTransaction?,
+        deleteAfterExecution: Boolean
+    ) {
+        runInTransaction {
+            applyBalanceDelta(
+                type = transaction.type,
+                amount = transaction.amount,
+                sourceAccountId = transaction.sourceAccountId,
+                destinationAccountId = transaction.destinationAccountId,
+                sign = 1
+            )
+            dao.insertTransaction(transaction)
+            if (deleteAfterExecution) {
+                dao.deletePlannedTransaction(planned)
+            } else if (updatedPlanned != null) {
+                dao.updatePlannedTransaction(updatedPlanned)
+            }
+        }
+    }
+
+    suspend fun completeSavingsGoalAtomically(
+        goal: SavingsGoal,
+        recordAsExpense: Boolean,
+        amount: Double,
+        fromAccountId: Int,
+        categoryId: Int?,
+        note: String,
+        timestamp: Long
+    ) {
+        runInTransaction {
+            if (recordAsExpense) {
+                applyBalanceDelta(
+                    type = "Expense",
+                    amount = amount,
+                    sourceAccountId = fromAccountId,
+                    destinationAccountId = null,
+                    sign = 1
+                )
+                dao.insertTransaction(
+                    Transaction(
+                        title = note.ifBlank { goal.name },
+                        amount = amount,
+                        type = "Expense",
+                        timestamp = timestamp,
+                        categoryId = categoryId,
+                        sourceAccountId = fromAccountId
+                    )
+                )
+                dao.insertTransaction(
+                    Transaction(
+                        title = "Svincolato per acquisto: ${goal.name}",
+                        amount = amount,
+                        type = "VirtualWithdrawal",
+                        timestamp = timestamp,
+                        sourceAccountId = fromAccountId
+                    )
+                )
+            }
+            dao.deleteSavingsGoal(goal)
+        }
+    }
+
+    suspend fun replaceAllDataFromBackup(backup: BudgieBackup) {
+        runInTransaction {
+            clearAllUserData()
+
+            val accountIdMap = mutableMapOf<Int, Int>()
+            backup.accounts.forEach { acc ->
+                val newId = dao.insertAccount(
+                    Account(
+                        name = acc.name.trim().ifEmpty { "Conto" },
+                        type = acc.type,
+                        balance = if (acc.balance.isFinite()) acc.balance else 0.0,
+                        isIncludedInTotal = acc.isIncludedInTotal
+                    )
+                ).toInt()
+                accountIdMap[acc.id] = newId
+            }
+
+            val categoryIdMap = mutableMapOf<Int, Int>()
+            backup.categories.filter { it.parentCategoryId == null }.forEach { cat ->
+                val newId = dao.insertCategory(
+                    Category(
+                        name = cat.name.trim().ifEmpty { "Categoria" },
+                        iconEmoji = cat.iconEmoji.ifBlank { "🌍" },
+                        parentCategoryId = null,
+                        isCustom = cat.isCustom,
+                        type = cat.type,
+                        isQuickAction = cat.isQuickAction,
+                        defaultAccountId = cat.defaultAccountId?.let { accountIdMap[it] }
+                    )
+                ).toInt()
+                categoryIdMap[cat.id] = newId
+            }
+            backup.categories.filter { it.parentCategoryId != null }.forEach { subCat ->
+                val newParentId = subCat.parentCategoryId?.let { categoryIdMap[it] }
+                val newId = dao.insertCategory(
+                    Category(
+                        name = subCat.name.trim().ifEmpty { "Sottocategoria" },
+                        iconEmoji = subCat.iconEmoji.ifBlank { "🌍" },
+                        parentCategoryId = newParentId,
+                        isCustom = subCat.isCustom,
+                        type = subCat.type,
+                        isQuickAction = subCat.isQuickAction,
+                        defaultAccountId = subCat.defaultAccountId?.let { accountIdMap[it] }
+                    )
+                ).toInt()
+                categoryIdMap[subCat.id] = newId
+            }
+
+            val goalIdMap = mutableMapOf<Int, Int>()
+            backup.savingsGoals.forEach { goal ->
+                val safeTarget = if (goal.targetAmount.isFinite() && goal.targetAmount >= 0.0) goal.targetAmount else 0.0
+                val safeCurrent = if (goal.currentAmount.isFinite() && goal.currentAmount >= 0.0) goal.currentAmount else 0.0
+                val newId = dao.insertSavingsGoal(
+                    SavingsGoal(
+                        name = goal.name.trim().ifEmpty { "Obiettivo" },
+                        targetAmount = safeTarget,
+                        currentAmount = safeCurrent,
+                        deadline = goal.deadline,
+                        iconEmoji = goal.iconEmoji
+                    )
+                ).toInt()
+                goalIdMap[goal.id] = newId
+            }
+
+            backup.transactions.forEach { tx ->
+                if (!tx.amount.isFinite() || tx.amount < 0.0) return@forEach
+                val newSourceAcc = accountIdMap[tx.sourceAccountId] ?: return@forEach
+                val newDestAcc = tx.destinationAccountId?.let { accountIdMap[it] }
+                val newCatId = tx.categoryId?.let { categoryIdMap[it] }
+                val newGoalId = tx.savingsGoalId?.let { goalIdMap[it] }
+
+                dao.insertTransaction(
+                    Transaction(
+                        title = tx.title,
+                        amount = tx.amount,
+                        type = tx.type,
+                        timestamp = tx.timestamp,
+                        categoryId = newCatId,
+                        sourceAccountId = newSourceAcc,
+                        destinationAccountId = newDestAcc,
+                        savingsGoalId = newGoalId,
+                        isFromPlanned = tx.isFromPlanned
+                    )
+                )
+            }
+
+            backup.budgets.forEach { budget ->
+                if (!budget.amountLimit.isFinite() || budget.amountLimit <= 0.0) return@forEach
+                val newCatId = budget.categoryId?.let { categoryIdMap[it] }
+                val newSubId = budget.subCategoryId?.let { categoryIdMap[it] }
+                val newAccId = budget.accountId?.let { accountIdMap[it] }
+                dao.insertBudget(
+                    Budget(
+                        categoryId = newCatId,
+                        subCategoryId = newSubId,
+                        accountId = newAccId,
+                        amountLimit = budget.amountLimit,
+                        period = budget.period,
+                        notifyOnOverflow = budget.notifyOnOverflow,
+                        autoRenew = budget.autoRenew,
+                        createdAt = budget.createdAt,
+                        isPinnedToHome = budget.isPinnedToHome
+                    )
+                )
+            }
+
+            backup.plannedTransactions.forEach { planned ->
+                if (!planned.amount.isFinite() || planned.amount <= 0.0) return@forEach
+                val newCatId = planned.categoryId?.let { categoryIdMap[it] }
+                val newSubId = planned.subCategoryId?.let { categoryIdMap[it] }
+                val newSourceAcc = accountIdMap[planned.sourceAccountId] ?: return@forEach
+                val newDestAcc = planned.destinationAccountId?.let { accountIdMap[it] }
+
+                dao.insertPlannedTransaction(
+                    PlannedTransaction(
+                        title = planned.title,
+                        type = planned.type,
+                        isRecurring = planned.isRecurring,
+                        frequencyInterval = planned.frequencyInterval,
+                        frequencyUnit = planned.frequencyUnit,
+                        startDate = planned.startDate,
+                        amount = planned.amount,
+                        categoryId = newCatId,
+                        subCategoryId = newSubId,
+                        sourceAccountId = newSourceAcc,
+                        destinationAccountId = newDestAcc,
+                        lastExecutedDate = planned.lastExecutedDate,
+                        isActive = planned.isActive
+                    )
+                )
+            }
+        }
+    }
 
     suspend fun clearAllUserData() {
         dao.clearAccounts()

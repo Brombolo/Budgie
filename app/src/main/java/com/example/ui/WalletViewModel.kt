@@ -1,19 +1,30 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.example.data.*
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.io.File
 import java.util.Calendar
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.io.File
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class WalletViewModel(application: Application, private val repository: BudgieRepository) : AndroidViewModel(application) {
 
@@ -25,7 +36,26 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
     val savingsGoals = repository.allSavingsGoals.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val plannedTransactions = repository.allPlannedTransactions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val prefs = application.getSharedPreferences("BudgiePrefs", android.content.Context.MODE_PRIVATE)
+    private val prefs = application.getSharedPreferences("BudgiePrefs", Context.MODE_PRIVATE)
+    private val moshi: Moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
+    private val backupAdapter = moshi.adapter(BudgieBackup::class.java)
+    private val plannedExecutionMutex = Mutex()
+    private val dismissedNotificationIds = MutableStateFlow(loadDismissedNotificationIds())
+
+    private fun loadDismissedNotificationIds(): Set<String> {
+        return prefs.getStringSet("dismissed_notification_ids", emptySet())?.toSet() ?: emptySet()
+    }
+
+    private fun persistDismissedNotificationId(id: String) {
+        val updated = (dismissedNotificationIds.value + id).takeLast(MAX_PERSISTED_NOTIFICATION_IDS).toSet()
+        dismissedNotificationIds.value = updated
+        prefs.edit().putStringSet("dismissed_notification_ids", updated).apply()
+    }
+
+    private fun formatCurrency(amount: Double, symbol: String = currencySymbol.value): String {
+        val formatted = String.format(java.util.Locale.ITALIAN, "%.2f", amount)
+        return "$formatted $symbol"
+    }
 
     // --- UI FILTERS STATE ---
     private val _selectedAccountId = MutableStateFlow<Int?>(null) // null = All Accounts
@@ -100,23 +130,38 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
     }
 
     fun removeNotification(id: String) {
+        persistDismissedNotificationId(id)
         notifications.value = notifications.value.filter { it.id != id }
     }
 
     fun removeNotificationsForBudget(budgetId: Int) {
+        notifications.value.filter { it.budgetId == budgetId }.forEach { persistDismissedNotificationId(it.id) }
         notifications.value = notifications.value.filter { it.budgetId != budgetId }
     }
 
     fun clearAllNotifications() {
+        val allIds = (dismissedNotificationIds.value + notifications.value.map { it.id })
+            .takeLast(MAX_PERSISTED_NOTIFICATION_IDS)
+            .toSet()
+        dismissedNotificationIds.value = allIds
+        prefs.edit().putStringSet("dismissed_notification_ids", allIds).apply()
         notifications.value = emptyList()
     }
 
     private fun showSystemNotification(title: String, message: String) {
         val context = getApplication<Application>().applicationContext
-        val notificationManager = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+
         val channelId = "budgie_notifications"
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = android.app.NotificationChannel(
                 channelId,
                 "Notifiche Budgie",
@@ -126,14 +171,14 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             }
             notificationManager.createNotificationChannel(channel)
         }
-        
+
         val builder = androidx.core.app.NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle(title)
             .setContentText(message)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            
+
         val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
         if (intent != null) {
             val pendingIntent = android.app.PendingIntent.getActivity(
@@ -144,15 +189,21 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             )
             builder.setContentIntent(pendingIntent)
         }
-        
-        notificationManager.notify(System.currentTimeMillis().toInt(), builder.build())
+
+        try {
+            notificationManager.notify(System.currentTimeMillis().toInt(), builder.build())
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently on Android 13+
+        }
     }
 
     private data class BudgetCheckState(
         val budgets: List<Budget>,
         val transactions: List<Transaction>,
+        val categories: List<Category>,
         val weekStart: String,
-        val monthStart: Int
+        val monthStart: Int,
+        val currencySymbol: String
     )
 
     val onboardingCompleted = MutableStateFlow(prefs.getBoolean("onboarding_completed", false))
@@ -227,13 +278,14 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                     "Deutsch" -> "Initialer Kontostand"
                     else -> "Saldo Iniziale"
                 }
-                val newCatId = repository.insertCategory(Category(name = catName, iconEmoji = "🏁", parentCategoryId = null, isCustom = false, type = "Income")).toInt()
+                val catType = if (firstAccountBalance >= 0) "Income" else "Expense"
+                val newCatId = repository.insertCategory(Category(name = catName, iconEmoji = "🏁", parentCategoryId = null, isCustom = false, type = catType)).toInt()
                 
                 repository.insertTransaction(
                     Transaction(
                         title = catName,
                         amount = kotlin.math.abs(firstAccountBalance),
-                        type = if (firstAccountBalance >= 0) "Income" else "Expense",
+                        type = catType,
                         timestamp = System.currentTimeMillis(),
                         categoryId = newCatId,
                         sourceAccountId = accountId,
@@ -294,19 +346,24 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             budgetModuleEnabled.value = true
             goalsModuleEnabled.value = true
             reportsModuleEnabled.value = true
+            categoriesModuleEnabled.value = true
             planningModuleEnabled.value = true
             exportModuleEnabled.value = true
+            pushNotificationsEnabled.value = true
             startOfWeek.value = "Lunedì"
             financialMonthStartDay.value = 1
             appLanguage.value = "Italiano"
             appTheme.value = "Chiaro"
+            currencyCode.value = "EUR"
+            currencySymbol.value = "€"
             showBudgieTip.value = true
             budgetViewPeriod.value = "Monthly"
             trendRangeType.value = "Days"
             trendRangeCount.value = 3
             trendCategoryFilterId.value = null
-            
-            clearAllNotifications()
+
+            dismissedNotificationIds.value = emptySet()
+            notifications.value = emptyList()
         }
     }
 
@@ -316,88 +373,74 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             _selectedAccountId.value = if (lastSelected == -1) null else lastSelected
         }
 
-        // Controllo al primissimo avvio: se presente un backup in Download, importalo automaticamente
+        // Inizializzazione sequenziale: popola le categorie di default se l'onboarding è completato
+        // e le categorie sono vuote (rimossa la race condition e l'auto-import silenzioso da Download)
         viewModelScope.launch {
             val completed = prefs.getBoolean("onboarding_completed", false)
-            if (!completed) {
-                try {
-                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    if (downloadsDir.exists()) {
-                        val backupFiles = downloadsDir.listFiles { _, name -> name.startsWith("budgie_backup_") && name.endsWith(".json") }
-                        if (backupFiles != null && backupFiles.isNotEmpty()) {
-                            val latestFile = backupFiles.maxByOrNull { it.lastModified() }
-                            if (latestFile != null) {
-                                val jsonStr = latestFile.readText(Charsets.UTF_8)
-                                importDatabaseFromJson(getApplication(), jsonStr) { _, _ -> }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        // Popola categorie se vuote e azzera dati se onboarding non completato
-        viewModelScope.launch {
-            val currentLang = prefs.getString("app_language", "Italiano") ?: "Italiano"
-            repository.seedInitialDataIfEmpty(currentLang)
-            val completed = prefs.getBoolean("onboarding_completed", false)
-            if (!completed) {
-                repository.clearAllUserData()
+            if (completed) {
+                val currentLang = prefs.getString("app_language", "Italiano") ?: "Italiano"
+                repository.seedInitialDataIfEmpty(currentLang)
             }
         }
 
         // Controllo automatico budget scaduti e sforati
         viewModelScope.launch {
-            combine(budgets, transactions, startOfWeek, financialMonthStartDay) { b, t, w, m ->
-                BudgetCheckState(b, t, w, m)
+            combine(
+                budgets,
+                transactions,
+                categories,
+                startOfWeek,
+                financialMonthStartDay,
+                currencySymbol
+            ) { values ->
+                @Suppress("UNCHECKED_CAST")
+                BudgetCheckState(
+                    budgets = values[0] as List<Budget>,
+                    transactions = values[1] as List<Transaction>,
+                    categories = values[2] as List<Category>,
+                    weekStart = values[3] as String,
+                    monthStart = values[4] as Int,
+                    currencySymbol = values[5] as String
+                )
             }.collect { state ->
                 val now = System.currentTimeMillis()
                 val newNotifications = mutableListOf<InAppNotification>()
-                
+                val existingIds = notifications.value.map { it.id }.toSet() + dismissedNotificationIds.value
+
                 state.budgets.forEach { budget ->
                     val bounds = getBudgetBounds(budget, now, state.weekStart, state.monthStart)
-                    
+                    val budgetName = if (budget.categoryId != null) {
+                        state.categories.find { it.id == budget.categoryId }?.name ?: "Categoria"
+                    } else {
+                        "Complessivo"
+                    }
+                    val limitStr = formatCurrency(budget.amountLimit, state.currencySymbol)
+
                     // 1. Controllo scadenza budget (se non auto-rinnovato)
                     if (!budget.autoRenew && now > bounds.second) {
                         val notifId = "expired_${budget.id}_${budget.createdAt}"
-                        val alreadyNotified = notifications.value.any { it.id == notifId }
-                        if (!alreadyNotified) {
-                            val budgetName = when {
-                                budget.categoryId != null -> {
-                                    categories.value.find { it.id == budget.categoryId }?.name ?: "Categoria"
-                                }
-                                else -> "Complessivo"
-                            }
+                        if (notifId !in existingIds) {
                             newNotifications.add(
                                 InAppNotification(
                                     id = notifId,
                                     title = "Budget Scaduto ⏱️",
-                                    message = "Il tuo budget $budgetName da ${String.format(java.util.Locale.ITALIAN, "%.2f €", budget.amountLimit)} è scaduto. Clicca per reimpostarlo, modificarlo o eliminarlo.",
+                                    message = "Il tuo budget $budgetName da $limitStr è scaduto. Clicca per reimpostarlo, modificarlo o eliminarlo.",
                                     budgetId = budget.id
                                 )
                             )
                         }
                     }
-                    
+
                     // 2. Controllo sforamento budget (se abilitato notifyOnOverflow)
                     if (budget.notifyOnOverflow) {
-                        val spending = getBudgetSpending(budget, state.transactions)
+                        val spending = getBudgetSpending(budget, state.transactions, state.categories)
                         if (spending > budget.amountLimit) {
                             val notifId = "overflow_${budget.id}_${bounds.first}"
-                            val alreadyNotified = notifications.value.any { it.id == notifId }
-                            if (!alreadyNotified) {
-                                val budgetName = when {
-                                    budget.categoryId != null -> {
-                                        categories.value.find { it.id == budget.categoryId }?.name ?: "Categoria"
-                                    }
-                                    else -> "Complessivo"
-                                }
-                                val limitStr = String.format(java.util.Locale.ITALIAN, "%.2f €", budget.amountLimit)
-                                val spendingStr = String.format(java.util.Locale.ITALIAN, "%.2f €", spending)
-                                
+                            if (notifId !in existingIds) {
+                                val spendingStr = formatCurrency(spending, state.currencySymbol)
                                 val title = "Budget Superato! ⚠️"
                                 val msg = "Il tuo budget $budgetName da $limitStr è stato superato! Spesa corrente: $spendingStr."
-                                
+
                                 newNotifications.add(
                                     InAppNotification(
                                         id = notifId,
@@ -406,8 +449,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                                         budgetId = budget.id
                                     )
                                 )
-                                
-                                // Mostra notifica reale di sistema
+
                                 if (pushNotificationsEnabled.value) {
                                     showSystemNotification(title, msg)
                                 }
@@ -415,68 +457,80 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                         }
                     }
                 }
-                
+
                 if (newNotifications.isNotEmpty()) {
                     notifications.value = notifications.value + newNotifications
                 }
             }
         }
 
-        // Controllo ed esecuzione automatica transazioni pianificate (Pianificazione)
+        // Controllo ed esecuzione automatica transazioni pianificate (protetto da Mutex)
         viewModelScope.launch {
             repository.allPlannedTransactions.collect { plannedList ->
-                val now = System.currentTimeMillis()
-                plannedList.forEach { planned ->
-                    // Se una transazione una-tantum (non ricorrente) è già stata eseguita in precedenza o non è attiva, rimuovila automaticamente
-                    if (!planned.isRecurring && (!planned.isActive || (planned.lastExecutedDate != null && planned.lastExecutedDate <= now))) {
-                        repository.deletePlannedTransaction(planned)
-                        return@forEach
-                    }
+                plannedExecutionMutex.withLock {
+                    processDuePlannedTransactions(plannedList)
+                }
+            }
+        }
+    }
 
-                    if (planned.isActive) {
-                        var currentPlanned = planned
-                        var tempLastExecuted = planned.lastExecutedDate
-                        var tempIsActive = planned.isActive
-                        
-                        while (tempIsActive) {
-                            val nextExecution = if (tempLastExecuted == null) {
-                                currentPlanned.startDate
-                            } else {
-                                if (!currentPlanned.isRecurring) {
-                                    tempIsActive = false
-                                    break
-                                } else {
-                                    calculateNextScheduledDate(
-                                        currentPlanned.startDate,
-                                        tempLastExecuted,
-                                        currentPlanned.frequencyInterval ?: 1,
-                                        currentPlanned.frequencyUnit ?: "giorni"
-                                    )
-                                }
-                            }
-                            
-                            if (nextExecution <= now) {
-                                executePlannedTransaction(currentPlanned, nextExecution)
-                                
-                                tempLastExecuted = nextExecution
-                                if (!currentPlanned.isRecurring) {
-                                    tempIsActive = false
-                                    // Una volta scaduta/eseguita, la voce programmata singola viene rimossa automaticamente dall'elenco
-                                    repository.deletePlannedTransaction(currentPlanned)
-                                    break
-                                } else {
-                                    val updated = currentPlanned.copy(
-                                        lastExecutedDate = tempLastExecuted,
-                                        isActive = tempIsActive
-                                    )
-                                    repository.updatePlannedTransaction(updated)
-                                    currentPlanned = updated
-                                }
-                            } else {
-                                break
-                            }
-                        }
+    private suspend fun processDuePlannedTransactions(plannedList: List<PlannedTransaction>) {
+        val now = System.currentTimeMillis()
+        plannedList.forEach { planned ->
+            // Se una transazione una-tantum è già stata eseguita o non è attiva, rimuovila
+            if (!planned.isRecurring && (!planned.isActive || (planned.lastExecutedDate != null && planned.lastExecutedDate <= now))) {
+                repository.deletePlannedTransaction(planned)
+                return@forEach
+            }
+
+            if (!planned.isActive) return@forEach
+
+            var currentPlanned = planned
+            var tempLastExecuted = planned.lastExecutedDate
+            var iterations = 0
+            val maxIterations = 500 // Safety guard against pathological intervals
+
+            while (iterations < maxIterations) {
+                iterations++
+                val nextExecution = if (tempLastExecuted == null) {
+                    currentPlanned.startDate
+                } else {
+                    if (!currentPlanned.isRecurring) {
+                        break
+                    } else {
+                        calculateNextScheduledDate(
+                            currentPlanned.startDate,
+                            tempLastExecuted,
+                            currentPlanned.frequencyInterval ?: 1,
+                            currentPlanned.frequencyUnit ?: "giorni"
+                        )
                     }
+                }
+
+                if (nextExecution > now) break
+
+                val tx = buildPlannedExecutionTransaction(currentPlanned, nextExecution)
+                if (!currentPlanned.isRecurring) {
+                    repository.executePlannedTransactionAtomically(
+                        planned = currentPlanned,
+                        transaction = tx,
+                        updatedPlanned = null,
+                        deleteAfterExecution = true
+                    )
+                    break
+                } else {
+                    val updated = currentPlanned.copy(
+                        lastExecutedDate = nextExecution,
+                        isActive = true
+                    )
+                    repository.executePlannedTransactionAtomically(
+                        planned = currentPlanned,
+                        transaction = tx,
+                        updatedPlanned = updated,
+                        deleteAfterExecution = false
+                    )
+                    tempLastExecuted = nextExecution
+                    currentPlanned = updated
                 }
             }
         }
@@ -508,21 +562,48 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             val accountId = repository.insertAccount(Account(name = name, type = type, balance = initialBalance, isIncludedInTotal = true)).toInt()
             
             if (initialBalance != 0.0) {
-                // Find or create "Saldo iniziale" category
+                // Find or create localized "Initial Balance" category
                 val allCats = repository.allCategories.first()
-                val targetCatName = "Saldo iniziale"
-                var saldoInizialeCat = allCats.find { it.name.equals(targetCatName, ignoreCase = true) }
-                
-                if (saldoInizialeCat == null) {
-                    val newCatId = repository.insertCategory(Category(name = targetCatName, iconEmoji = "🏁", parentCategoryId = null, isCustom = false, type = "Income")).toInt()
-                    saldoInizialeCat = Category(id = newCatId, name = targetCatName, iconEmoji = "🏁", parentCategoryId = null, isCustom = false, type = "Income")
+                val targetCatName = when (appLanguage.value) {
+                    "English" -> "Initial Balance"
+                    "Español" -> "Saldo inicial"
+                    "Català" -> "Saldo inicial"
+                    "Français" -> "Solde initial"
+                    "Deutsch" -> "Initialer Kontostand"
+                    else -> "Saldo iniziale"
                 }
-                
+                val catType = if (firstAccountBalance >= 0) "Income" else "Expense"
+                var saldoInizialeCat = allCats.find {
+                    it.name.equals(targetCatName, ignoreCase = true) ||
+                        it.name.equals("Saldo iniziale", ignoreCase = true) ||
+                        it.name.equals("Initial Balance", ignoreCase = true)
+                }
+
+                if (saldoInizialeCat == null) {
+                    val newCatId = repository.insertCategory(
+                        Category(
+                            name = targetCatName,
+                            iconEmoji = "🏁",
+                            parentCategoryId = null,
+                            isCustom = false,
+                            type = catType
+                        )
+                    ).toInt()
+                    saldoInizialeCat = Category(
+                        id = newCatId,
+                        name = targetCatName,
+                        iconEmoji = "🏁",
+                        parentCategoryId = null,
+                        isCustom = false,
+                        type = catType
+                    )
+                }
+
                 repository.insertTransaction(
                     Transaction(
                         title = saldoInizialeCat.name,
-                        amount = kotlin.math.abs(initialBalance),
-                        type = if (initialBalance >= 0) "Income" else "Expense",
+                        amount = kotlin.math.abs(firstAccountBalance),
+                        type = catType,
                         timestamp = System.currentTimeMillis(),
                         categoryId = saldoInizialeCat.id,
                         sourceAccountId = accountId,
@@ -563,30 +644,12 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
         }
     }
 
-    private suspend fun executePlannedTransaction(planned: PlannedTransaction, timestamp: Long) {
-        val src = repository.getAccountById(planned.sourceAccountId)
-        if (src != null) {
-            when (planned.type) {
-                "Expense" -> {
-                    repository.updateAccount(src.copy(balance = src.balance - planned.amount))
-                }
-                "Income" -> {
-                    repository.updateAccount(src.copy(balance = src.balance + planned.amount))
-                }
-                "Transfer" -> {
-                    if (planned.destinationAccountId != null) {
-                        val dest = repository.getAccountById(planned.destinationAccountId)
-                        if (dest != null) {
-                            repository.updateAccount(src.copy(balance = src.balance - planned.amount))
-                            repository.updateAccount(dest.copy(balance = dest.balance + planned.amount))
-                        }
-                    }
-                }
-            }
-        }
-        
+    private suspend fun buildPlannedExecutionTransaction(
+        planned: PlannedTransaction,
+        timestamp: Long
+    ): Transaction {
         val targetCategoryId = planned.subCategoryId ?: planned.categoryId
-        
+
         val categoryName = if (planned.type != "Transfer" && targetCategoryId != null) {
             val allCats = repository.allCategories.first()
             val catObj = allCats.find { it.id == targetCategoryId }
@@ -599,26 +662,28 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                 }
             } else ""
         } else ""
-        
+
         val defaultTitle = if (planned.title.isNotBlank()) {
             planned.title
         } else {
             val titlePrefix = if (planned.isRecurring) "Pianificato Ricorrente" else "Pianificato Programmato"
-            val label = if (planned.type == "Transfer") "Giroconto" else if (planned.type == "Expense") "Spesa" else "Entrata"
+            val label = when (planned.type) {
+                "Transfer" -> "Giroconto"
+                "Expense" -> "Spesa"
+                else -> "Entrata"
+            }
             "$titlePrefix - $label" + (if (categoryName.isNotEmpty()) " ($categoryName)" else "")
         }
 
-        repository.insertTransaction(
-            Transaction(
-                title = defaultTitle,
-                amount = planned.amount,
-                type = planned.type,
-                timestamp = timestamp,
-                categoryId = targetCategoryId,
-                sourceAccountId = planned.sourceAccountId,
-                destinationAccountId = planned.destinationAccountId,
-                isFromPlanned = true
-            )
+        return Transaction(
+            title = defaultTitle,
+            amount = planned.amount,
+            type = planned.type,
+            timestamp = timestamp,
+            categoryId = targetCategoryId,
+            sourceAccountId = planned.sourceAccountId,
+            destinationAccountId = planned.destinationAccountId,
+            isFromPlanned = true
         )
     }
 
@@ -660,30 +725,9 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
     }
 
     fun addTransaction(title: String, amount: Double, type: String, categoryId: Int?, sourceAccountId: Int, destinationAccountId: Int? = null, customTimestamp: Long? = null) {
+        if (!amount.isFinite() || amount <= 0.0) return
         viewModelScope.launch {
-            // Aggiorna saldo conti
-            val src = repository.getAccountById(sourceAccountId)
-            if (src != null) {
-                when (type) {
-                    "Expense" -> {
-                        repository.updateAccount(src.copy(balance = src.balance - amount))
-                    }
-                    "Income" -> {
-                        repository.updateAccount(src.copy(balance = src.balance + amount))
-                    }
-                    "Transfer" -> {
-                        if (destinationAccountId != null) {
-                            val dest = repository.getAccountById(destinationAccountId)
-                            if (dest != null) {
-                                repository.updateAccount(src.copy(balance = src.balance - amount))
-                                repository.updateAccount(dest.copy(balance = dest.balance + amount))
-                            }
-                        }
-                    }
-                }
-            }
-            // Inserisci transazione
-            repository.insertTransaction(
+            repository.addTransactionAtomically(
                 Transaction(
                     title = title,
                     amount = amount,
@@ -698,80 +742,15 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
     }
 
     fun updateTransaction(newTx: Transaction, oldTx: Transaction) {
+        if (!newTx.amount.isFinite() || newTx.amount <= 0.0) return
         viewModelScope.launch {
-            // 1. Ripristina saldo conti della vecchia transazione
-            val oldSrc = repository.getAccountById(oldTx.sourceAccountId)
-            if (oldSrc != null) {
-                when (oldTx.type) {
-                    "Expense" -> {
-                        repository.updateAccount(oldSrc.copy(balance = oldSrc.balance + oldTx.amount))
-                    }
-                    "Income" -> {
-                        repository.updateAccount(oldSrc.copy(balance = oldSrc.balance - oldTx.amount))
-                    }
-                    "Transfer" -> {
-                        if (oldTx.destinationAccountId != null) {
-                            val oldDest = repository.getAccountById(oldTx.destinationAccountId)
-                            if (oldDest != null) {
-                                repository.updateAccount(oldSrc.copy(balance = oldSrc.balance + oldTx.amount))
-                                repository.updateAccount(oldDest.copy(balance = oldDest.balance - oldTx.amount))
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Applica saldo conti della nuova transazione
-            val newSrc = repository.getAccountById(newTx.sourceAccountId)
-            if (newSrc != null) {
-                when (newTx.type) {
-                    "Expense" -> {
-                        repository.updateAccount(newSrc.copy(balance = newSrc.balance - newTx.amount))
-                    }
-                    "Income" -> {
-                        repository.updateAccount(newSrc.copy(balance = newSrc.balance + newTx.amount))
-                    }
-                    "Transfer" -> {
-                        if (newTx.destinationAccountId != null) {
-                            val newDest = repository.getAccountById(newTx.destinationAccountId)
-                            if (newDest != null) {
-                                repository.updateAccount(newSrc.copy(balance = newSrc.balance - newTx.amount))
-                                repository.updateAccount(newDest.copy(balance = newDest.balance + newTx.amount))
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Salva nel database
-            repository.updateTransaction(newTx)
+            repository.updateTransactionAtomically(newTx = newTx, oldTx = oldTx)
         }
     }
 
     fun deleteTransaction(transaction: Transaction) {
         viewModelScope.launch {
-            // Ripristina saldo conti
-            val src = repository.getAccountById(transaction.sourceAccountId)
-            if (src != null) {
-                when (transaction.type) {
-                    "Expense" -> {
-                        repository.updateAccount(src.copy(balance = src.balance + transaction.amount))
-                    }
-                    "Income" -> {
-                        repository.updateAccount(src.copy(balance = src.balance - transaction.amount))
-                    }
-                    "Transfer" -> {
-                        if (transaction.destinationAccountId != null) {
-                            val dest = repository.getAccountById(transaction.destinationAccountId)
-                            if (dest != null) {
-                                repository.updateAccount(src.copy(balance = src.balance + transaction.amount))
-                                repository.updateAccount(dest.copy(balance = dest.balance - transaction.amount))
-                            }
-                        }
-                    }
-                }
-            }
-            repository.deleteTransaction(transaction)
+            repository.deleteTransactionAtomically(transaction)
         }
     }
 
@@ -899,36 +878,15 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
         timestamp: Long
     ) {
         viewModelScope.launch {
-            if (recordAsExpense) {
-                // 1. Detrai dal conto reale
-                val account = repository.getAccountById(fromAccountId)
-                if (account != null) {
-                    repository.updateAccount(account.copy(balance = account.balance - amount))
-                }
-                // Inserisci spesa reale
-                repository.insertTransaction(
-                    Transaction(
-                        title = note.ifBlank { goal.name },
-                        amount = amount,
-                        type = "Expense",
-                        timestamp = timestamp,
-                        categoryId = subCategoryId ?: categoryId,
-                        sourceAccountId = fromAccountId
-                    )
-                )
-                // 2. Rilascia corrispondente importo salvato virtuale così il saldo disponibile si riallinea correttamente
-                repository.insertTransaction(
-                    Transaction(
-                        title = "Svincolato per acquisto: ${goal.name}",
-                        amount = amount,
-                        type = "VirtualWithdrawal",
-                        timestamp = timestamp,
-                        sourceAccountId = fromAccountId
-                    )
-                )
-            }
-            // Elimina l'obiettivo
-            repository.deleteSavingsGoal(goal)
+            repository.completeSavingsGoalAtomically(
+                goal = goal,
+                recordAsExpense = recordAsExpense,
+                amount = amount,
+                fromAccountId = fromAccountId,
+                categoryId = subCategoryId ?: categoryId,
+                note = note,
+                timestamp = timestamp
+            )
         }
     }
 
@@ -1018,7 +976,11 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
         }
     }
 
-    fun getBudgetSpending(budget: Budget, allTransactions: List<Transaction>): Double {
+    fun getBudgetSpending(
+        budget: Budget,
+        allTransactions: List<Transaction>,
+        allCategories: List<Category> = categories.value
+    ): Double {
         val bounds = getBudgetBounds(
             budget = budget,
             currentTime = System.currentTimeMillis(),
@@ -1041,7 +1003,7 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                 withAccount.filter { it.categoryId == budget.subCategoryId }.sumOf { it.amount }
             } else {
                 val allowedCategoryIds = mutableSetOf(budget.categoryId)
-                categories.value.filter { it.parentCategoryId == budget.categoryId }.forEach {
+                allCategories.filter { it.parentCategoryId == budget.categoryId }.forEach {
                     allowedCategoryIds.add(it.id)
                 }
                 withAccount.filter { it.categoryId in allowedCategoryIds }.sumOf { it.amount }
@@ -1056,10 +1018,6 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
             repository.deleteBudget(budget)
             removeNotificationsForBudget(budget.id)
         }
-    }
-
-    fun updateBudgetLimit(categoryId: Int, limit: Double, period: String) {
-        addOrUpdateBudget(categoryId = categoryId, accountId = null, amountLimit = limit, period = period, notifyOnOverflow = true)
     }
 
     // --- COMPUTED READABLE STATES (EXCLUDING INTERNAL TRANSFERS ACCORDINGLY) ---
@@ -1325,54 +1283,12 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
         }
     }
 
-    private fun getCutoffTimestamp(range: String): Long {
-        val cal = Calendar.getInstance()
-        cal.set(Calendar.HOUR_OF_DAY, 0)
-        cal.set(Calendar.MINUTE, 0)
-        cal.set(Calendar.SECOND, 0)
-        cal.set(Calendar.MILLISECOND, 0)
-        return when (range) {
-            "Today" -> cal.timeInMillis
-            "Week" -> {
-                cal.set(Calendar.DAY_OF_WEEK, cal.firstDayOfWeek)
-                cal.timeInMillis
-            }
-            "Month" -> {
-                cal.set(Calendar.DAY_OF_MONTH, 1)
-                cal.timeInMillis
-            }
-            else -> 0L // Custom or infinity
-        }
-    }
-
     fun exportFullDatabaseBackup(context: Context, onComplete: (Boolean, String) -> Unit) {
         viewModelScope.launch {
-            try {
-                val backup = BudgieBackup(
-                    accounts = accounts.value,
-                    categories = categories.value,
-                    transactions = transactions.value,
-                    budgets = budgets.value,
-                    savingsGoals = savingsGoals.value,
-                    plannedTransactions = plannedTransactions.value
-                )
-
-                val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
-                val jsonAdapter = moshi.adapter(BudgieBackup::class.java)
-                val jsonStr = jsonAdapter.toJson(backup)
-
-                val fileName = "budgie_backup_${System.currentTimeMillis()}.json"
-                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (!downloadsDir.exists()) downloadsDir.mkdirs()
-                val file = File(downloadsDir, fileName)
-                file.writeText(jsonStr, Charsets.UTF_8)
-
-                onComplete(true, "Backup completato: Download/${file.name}")
-            } catch (e: Exception) {
+            val result = withContext(Dispatchers.IO) {
                 try {
-                    val cacheDir = context.cacheDir
-                    val file = File(cacheDir, "budgie_backup.json")
                     val backup = BudgieBackup(
+                        schemaVersion = 2,
                         accounts = accounts.value,
                         categories = categories.value,
                         transactions = transactions.value,
@@ -1380,154 +1296,82 @@ class WalletViewModel(application: Application, private val repository: BudgieRe
                         savingsGoals = savingsGoals.value,
                         plannedTransactions = plannedTransactions.value
                     )
-                    val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
-                    val jsonStr = moshi.adapter(BudgieBackup::class.java).toJson(backup)
+                    val jsonStr = backupAdapter.toJson(backup)
+                    val fileName = "budgie_backup_${System.currentTimeMillis()}.json"
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val contentValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val resolver = context.contentResolver
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                        if (uri != null) {
+                            resolver.openOutputStream(uri)?.use { stream ->
+                                stream.write(jsonStr.toByteArray(Charsets.UTF_8))
+                            } ?: throw java.io.IOException("Impossibile aprire lo stream di destinazione")
+                            return@withContext Pair(true, "Backup completato: Download/$fileName")
+                        }
+                    }
+
+                    val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+                    val file = File(exportsDir, fileName)
                     file.writeText(jsonStr, Charsets.UTF_8)
-                    onComplete(true, "Backup salvato in cache: ${file.absolutePath}")
-                } catch (ex: Exception) {
-                    onComplete(false, "Errore backup: ${ex.localizedMessage}")
+                    Pair(true, "Backup salvato in: ${file.absolutePath}")
+                } catch (e: Exception) {
+                    Pair(false, "Errore backup: ${e.localizedMessage ?: "errore sconosciuto"}")
                 }
             }
+            onComplete(result.first, result.second)
         }
     }
 
     fun importDatabaseFromJson(context: Context, jsonString: String, onComplete: (Boolean, String) -> Unit) {
         viewModelScope.launch {
-            try {
-                val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()
-                val jsonAdapter = moshi.adapter(BudgieBackup::class.java)
-                val backup = jsonAdapter.fromJson(jsonString)
-
-                if (backup == null) {
-                    onComplete(false, "File di backup non valido o corrotto.")
-                    return@launch
-                }
-
-                val accountIdMap = mutableMapOf<Int, Int>()
-                backup.accounts.forEach { acc ->
-                    val newId = repository.insertAccount(
-                        Account(
-                            name = acc.name,
-                            type = acc.type,
-                            balance = acc.balance,
-                            isIncludedInTotal = acc.isIncludedInTotal
-                        )
-                    ).toInt()
-                    accountIdMap[acc.id] = newId
-                }
-
-                val categoryIdMap = mutableMapOf<Int, Int>()
-                backup.categories.filter { it.parentCategoryId == null }.forEach { cat ->
-                    val newId = repository.insertCategory(
-                        Category(
-                            name = cat.name,
-                            iconEmoji = cat.iconEmoji,
-                            parentCategoryId = null,
-                            isCustom = cat.isCustom,
-                            type = cat.type,
-                            isQuickAction = cat.isQuickAction
-                        )
-                    ).toInt()
-                    categoryIdMap[cat.id] = newId
-                }
-                backup.categories.filter { it.parentCategoryId != null }.forEach { subCat ->
-                    val newParentId = subCat.parentCategoryId?.let { categoryIdMap[it] }
-                    val newId = repository.insertCategory(
-                        Category(
-                            name = subCat.name,
-                            iconEmoji = subCat.iconEmoji,
-                            parentCategoryId = newParentId,
-                            isCustom = subCat.isCustom,
-                            type = subCat.type,
-                            isQuickAction = subCat.isQuickAction
-                        )
-                    ).toInt()
-                    categoryIdMap[subCat.id] = newId
-                }
-
-                backup.transactions.forEach { tx ->
-                    if (tx.type != "VirtualSaving" && tx.type != "VirtualWithdrawal" && tx.savingsGoalId == null &&
-                        !tx.title.contains("Accantonamento", true) && !tx.title.contains("Svincolo", true)) {
-                        val newSourceAcc = accountIdMap[tx.sourceAccountId] ?: return@forEach
-                        val newDestAcc = tx.destinationAccountId?.let { accountIdMap[it] }
-                        val newCatId = tx.categoryId?.let { categoryIdMap[it] }
-
-                        repository.insertTransaction(
-                            Transaction(
-                                title = tx.title,
-                                amount = tx.amount,
-                                type = tx.type,
-                                timestamp = tx.timestamp,
-                                categoryId = newCatId,
-                                sourceAccountId = newSourceAcc,
-                                destinationAccountId = newDestAcc,
-                                isFromPlanned = tx.isFromPlanned
-                            )
-                        )
-                    }
-                }
-
-                backup.budgets.forEach { budget ->
-                    val newCatId = budget.categoryId?.let { categoryIdMap[it] }
-                    val newSubId = budget.subCategoryId?.let { categoryIdMap[it] }
-                    val newAccId = budget.accountId?.let { accountIdMap[it] }
-                    repository.insertBudget(
-                        Budget(
-                            categoryId = newCatId,
-                            subCategoryId = newSubId,
-                            accountId = newAccId,
-                            amountLimit = budget.amountLimit,
-                            period = budget.period,
-                            notifyOnOverflow = budget.notifyOnOverflow,
-                            autoRenew = budget.autoRenew,
-                            createdAt = budget.createdAt,
-                            isPinnedToHome = budget.isPinnedToHome
-                        )
-                    )
-                }
-
-                backup.plannedTransactions.forEach { planned ->
-                    val newCatId = planned.categoryId?.let { categoryIdMap[it] }
-                    val newSubId = planned.subCategoryId?.let { categoryIdMap[it] }
-                    val newSourceAcc = accountIdMap[planned.sourceAccountId] ?: return@forEach
-                    val newDestAcc = planned.destinationAccountId?.let { accountIdMap[it] }
-
-                    repository.insertPlannedTransaction(
-                        PlannedTransaction(
-                            title = planned.title,
-                            type = planned.type,
-                            isRecurring = planned.isRecurring,
-                            frequencyInterval = planned.frequencyInterval,
-                            frequencyUnit = planned.frequencyUnit,
-                            startDate = planned.startDate,
-                            amount = planned.amount,
-                            categoryId = newCatId,
-                            subCategoryId = newSubId,
-                            sourceAccountId = newSourceAcc,
-                            destinationAccountId = newDestAcc,
-                            lastExecutedDate = planned.lastExecutedDate,
-                            isActive = planned.isActive
-                        )
-                    )
-                }
-
-                prefs.edit().putBoolean("onboarding_completed", true).apply()
-                onboardingCompleted.value = true
-
-                onComplete(true, "Backup importato con successo!")
-            } catch (e: Exception) {
-                onComplete(false, "Errore importazione: ${e.localizedMessage}")
+            if (jsonString.length > MAX_BACKUP_SIZE_BYTES) {
+                onComplete(false, "File di backup troppo grande.")
+                return@launch
             }
+
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val backup = backupAdapter.fromJson(jsonString)
+                        ?: return@withContext Pair(false, "File di backup non valido o corrotto.")
+
+                    if (backup.accounts.isEmpty() && backup.categories.isEmpty() && backup.transactions.isEmpty()) {
+                        return@withContext Pair(false, "Il file di backup è vuoto.")
+                    }
+
+                    repository.replaceAllDataFromBackup(backup)
+                    prefs.edit().putBoolean("onboarding_completed", true).apply()
+                    Pair(true, "Backup importato con successo!")
+                } catch (e: Exception) {
+                    Pair(false, "Errore importazione: ${e.localizedMessage ?: "formato non valido"}")
+                }
+            }
+
+            if (result.first) {
+                onboardingCompleted.value = true
+                clearAllNotifications()
+            }
+            onComplete(result.first, result.second)
         }
     }
 
     // --- VIEWMODEL PROVIDER FACTORY ---
     companion object {
+        private const val MAX_PERSISTED_NOTIFICATION_IDS = 200
+        private const val MAX_BACKUP_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
+
         fun provideFactory(application: Application): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val database = BudgieDatabase.getDatabase(application)
-                val repository = BudgieRepository(database.budgieDao())
+                val repository = BudgieRepository(
+                    dao = database.budgieDao(),
+                    runInTransaction = { block -> database.withTransaction { block() } }
+                )
                 return WalletViewModel(application, repository) as T
             }
         }
