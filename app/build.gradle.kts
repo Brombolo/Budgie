@@ -13,8 +13,8 @@ android {
     applicationId = "com.aistudio.budgie.fhnskp"
     minSdk = 24
     targetSdk = 35
-    versionCode = 3
-    versionName = "0.9.7"
+    versionCode = 4
+    versionName = "0.9.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -23,6 +23,8 @@ android {
     release {
       isCrunchPngs = false
       isMinifyEnabled = false
+      // Signed with the local debug keystore to stay compatible with prior installs until a release keystore is configured
+      signingConfig = signingConfigs.getByName("debug")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
     debug { }
